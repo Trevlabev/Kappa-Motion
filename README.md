@@ -28,3 +28,7 @@ Existing Kappa Motion — Studio Production Library, including INKLITH Motion En
 ## Canonical repository and publication
 All future editor development belongs in this repository (`main`). The website path `Trevlabev/GreenKappa-Labs:tools/kappa-motion/index.html` is a downstream release snapshot, initially identical to the canonical editor (Git blob `1cccb756aaf4b0faafaf7677bd01c98645434955`). Do not develop the mirror independently. The original Drive production archives remain private and unchanged. See `docs/PUBLISHING.md` for publishing and rollback. Package-only examples, screenshots and private fixture packs remain in their original release archives.
 
+
+
+## v0.2 candidate
+See [release notes and QA](docs/V0.2-RELEASE.md). Import an original INKLITH ZIP, select a component group, and choose Group pivot for shared motion or choose an individual layer. For GLB models, select the unsplit object and choose Split GLB meshes. Recover is local browser recovery, not cloud storage. The stable website snapshot remains v0.1 until acceptance checks are complete.

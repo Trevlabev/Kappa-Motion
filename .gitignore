@@ -1,0 +1,6 @@
+__pycache__/
+.venv/
+*.pyc
+/desktop-preview.png
+/mobile-preview.png
+/motion-preview.png

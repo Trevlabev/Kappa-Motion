@@ -1,6 +1,6 @@
 from playwright.sync_api import sync_playwright
 from pathlib import Path
-import json, trimesh, os, subprocess
+import json, trimesh, os, subprocess, io, zipfile
 from PIL import Image
 base=Path(__file__).resolve().parents[1]
 trimesh.creation.icosphere(subdivisions=1).export('/tmp/kappa_test.glb')
@@ -99,6 +99,41 @@ with sync_playwright() as p:
  for i in range(im.n_frames):im.seek(i);total+=im.info['duration']
  assert total==500,total
  page.locator('#closeDialog').click()
+ # Production presets, alternate aspect, and lossless PNG sequence.
+ page.locator('#transparent').uncheck();original=page.evaluate('KappaMotion.getProject()')
+ page.locator('#export').click();page.locator('#exportPreset').select_option('vertical')
+ assert page.locator('#exportAspect').input_value()=='9:16' and page.locator('#videoSize').input_value()=='1920'
+ page.locator('#exportPreset').select_option('composite')
+ assert page.locator('#exportAlpha').input_value()=='transparent' and page.locator('#seqFPS').input_value()=='24'
+ page.locator('#exportAspect').select_option('9:16');page.locator('#seqSize').select_option('480');page.locator('#seqFPS').select_option('12')
+ page.locator('#exportStart').fill('0.25');page.locator('#exportEnd').fill('0.75')
+ with page.expect_download(timeout=90000) as d:page.locator('#exportSequence').click()
+ assert d.value.suggested_filename.endswith('-png-sequence.zip')
+ archive='/tmp/kappa-sequence.zip';d.value.save_as(archive)
+ with zipfile.ZipFile(archive) as z:
+  assert z.testzip() is None
+  manifest=json.loads(z.read('manifest.json'));assert manifest['schema']=='greenkappa.motion.png-sequence.v1'
+  assert (manifest['width'],manifest['height'],manifest['frameRate'],manifest['frameCount'])==(270,480,12,6),manifest
+  assert manifest['sourceStartSeconds']==.25 and manifest['sourceEndSeconds']==.75 and manifest['outputDurationSeconds']==.5
+  assert manifest['alpha'].startswith('RGBA') and manifest['aspect']=='9:16'
+  expected=['frames/frame_%06d.png'%i for i in range(1,7)]
+  assert sorted(z.namelist())==sorted(expected+['manifest.json','README.txt'])
+  pixels=[]
+  for i,entry in enumerate(manifest['frames']):
+   assert entry['file']==expected[i] and entry['index']==i+1 and abs(entry['sourceTimeSeconds']-(.25+i/12))<1e-8
+   im=Image.open(io.BytesIO(z.read(entry['file'])));im.load();assert im.size==(270,480)
+   rgba=im.convert('RGBA');lo,hi=rgba.getchannel('A').getextrema();assert lo==0 and hi>0,(lo,hi)
+   pixels.append(rgba.tobytes())
+  assert len(set(pixels))>=2
+ page.locator('#closeDialog').click();assert page.evaluate('KappaMotion.getProject()')==original
+ # Pixel diagnostic ignores hidden RGB and reports endpoint differences.
+ assert page.evaluate("frameDifference(Uint8Array.of(255,0,0,0),Uint8Array.of(0,255,0,0))")=={'mean':0,'changed':0}
+ assert page.evaluate("frameDifference(Uint8Array.of(0,0,0,0),Uint8Array.of(255,0,0,255))")=={'mean':100,'changed':100}
+ page.locator('#export').click();page.locator('#analyzeLoop').click()
+ page.wait_for_function("document.getElementById('exportProgress').textContent.includes('wrap-step mean')",timeout=30000)
+ assert 'Endpoint mean difference' in page.locator('#exportProgress').inner_text()
+ page.locator('#closeDialog').click();assert page.evaluate('KappaMotion.getProject()')==original
+ print('PASS PNG ZIP CRC, numbered RGBA frames, exact manifest timing, portrait preset, loop diagnostic and project recovery',flush=True)
  # Cancel and recover without replacing the editable project.
  page.locator('#duration').fill('10');page.locator('#duration').press('Tab');original=page.evaluate('KappaMotion.getProject()')
  page.locator('#export').click();page.locator('#videoFormat').select_option('webm');page.locator('#videoSize').select_option('720');page.locator('#exportVideo').click()
@@ -106,6 +141,6 @@ with sync_playwright() as p:
  page.locator('#closeDialog').click();assert page.evaluate('KappaMotion.getProject()')==original
  page.set_viewport_size({'width':390,'height':844});page.locator('[data-tab="motion"]').click();page.screenshot(path=str(base/'mobile-preview.png'),full_page=True);assert page.locator('#motion').is_visible();assert not page.locator('main').is_visible();page.locator('[data-tab="stage"]').click();assert page.locator('main').is_visible()
  assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+1')
- print('PASS startup, 3D behavior math, playback, undo/redo, director, save/reopen, GLB+PNG import, PNG export, video decode, fast-start MP4 mux decode, adaptive and trimmed GIF decode, cancellation, mobile tabs; errors:',errors)
+ print('PASS startup, 3D behavior math, playback, undo/redo, director, save/reopen, GLB+PNG import, PNG export, video decode, fast-start MP4 mux decode, adaptive and trimmed GIF decode, PNG sequence archive, presets, loop diagnostics, cancellation, mobile tabs; errors:',errors)
  assert not errors,errors
  b.close()

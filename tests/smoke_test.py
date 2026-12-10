@@ -10,7 +10,7 @@ with sync_playwright() as p:
  page=b.new_page(viewport={'width':1440,'height':1000},accept_downloads=True)
  errors=[];page.on('pageerror',lambda e:(errors.append(str(e)),print('PAGE ERROR',e,flush=True)))
  page.on('dialog',lambda d:d.accept())
- page.set_content(base.joinpath('index.html').read_text());page.wait_for_function('window.KappaMotion!==undefined',timeout=3000);page.wait_for_timeout(500)
+ page.route('https://motion.test/',lambda route:route.fulfill(body=base.joinpath('index.html').read_text(),content_type='text/html'));page.goto('https://motion.test/');page.wait_for_function('window.KappaMotion!==undefined',timeout=3000);page.wait_for_timeout(500)
  assert page.evaluate('KappaMotion.getProject().objects.length')==6
  page.screenshot(path=str(base/'desktop-preview.png'),full_page=True)
  page.evaluate('KappaMotion.renderAt(1.6)');page.wait_for_timeout(200);page.screenshot(path=str(base/'motion-preview.png'),full_page=False)
@@ -42,10 +42,37 @@ with sync_playwright() as p:
  stream=probe['streams'][0];assert stream['width']==720 and stream['height']==406 and int(stream['nb_read_frames'])>=2,stream
  assert page.locator('#exportDownload').is_visible();page.locator('#closeDialog').click()
  assert page.evaluate('KappaMotion.getProject()')==original
- # MP4 is optional; where supported, verify the downloaded MP4 decodes.
+ # Always verify the actual MP4 muxer with real AVC data from FFmpeg, even
+ # if the browser lacks a WebCodecs AVC encoder.
+ fixture='/tmp/kappa-avc-fixture.mp4'
+ subprocess.run(['ffmpeg','-y','-v','error','-f','lavfi','-i','testsrc2=size=160x90:rate=24','-frames:v','24','-c:v','libx264','-profile:v','baseline','-bf','0','-pix_fmt','yuv420p',fixture],check=True)
+ raw=Path(fixture).read_bytes();pos=raw.index(b'avcC');size=int.from_bytes(raw[pos-4:pos],'big');config=list(raw[pos+4:pos-4+size])
+ probe=json.loads(subprocess.check_output(['ffprobe','-v','error','-show_packets','-select_streams','v:0','-of','json',fixture]))
+ samples=[{'data':list(raw[int(p['pos']):int(p['pos'])+int(p['size'])]),'timestamp':round(i*1000000/24),'key':'K' in p['flags']} for i,p in enumerate(probe['packets'])]
+ output=page.evaluate("async ([samples,config])=>Array.from(new Uint8Array(await makeMP4(samples.map(s=>({...s,data:Uint8Array.from(s.data)})),Uint8Array.from(config),160,90,24).arrayBuffer()))",[samples,config])
+ muxed='/tmp/kappa-muxed.mp4';Path(muxed).write_bytes(bytes(output))
+ subprocess.run(['ffmpeg','-v','error','-i',muxed,'-f','null','-'],check=True)
+ probe=json.loads(subprocess.check_output(['ffprobe','-v','error','-count_frames','-show_streams','-of','json',muxed]))
+ stream=probe['streams'][0];assert stream['codec_name']=='h264' and stream['nb_read_frames']=='24' and stream['avg_frame_rate']=='24/1' and abs(float(stream['duration'])-1)<.001,stream
+ assert bytes(output).index(b'moov')<bytes(output).index(b'mdat')
+ # Exercise production H.264 with a timeline subrange where the actual
+ # selected codec is supported, not merely where the API exists.
  page.locator('#export').click()
- if page.locator('#videoFormat option[value="mp4"]').is_enabled():
+ if page.evaluate('getAVCConfig(720,406,24,1)'):
   page.locator('#videoFormat').select_option('mp4');page.locator('#videoSize').select_option('720');page.locator('#videoFPS').select_option('24')
+  page.locator('#exportStart').fill('0.25');page.locator('#exportEnd').fill('1.25')
+  with page.expect_download(timeout=90000) as d:page.locator('#exportVideo').click()
+  assert d.value.suggested_filename.endswith('.mp4')
+  video='/tmp/kappa-production.mp4';d.value.save_as(video);subprocess.run(['ffmpeg','-v','error','-i',video,'-f','null','-'],check=True)
+  probe=json.loads(subprocess.check_output(['ffprobe','-v','error','-count_frames','-show_streams','-of','json',video]));stream=probe['streams'][0]
+  assert stream['codec_name']=='h264' and stream['nb_read_frames']=='24' and stream['avg_frame_rate']=='24/1' and abs(float(stream['duration'])-1)<.001,stream
+  print('PASS production WebCodecs AVC, exact frame count, duration and decode',flush=True)
+ else: print('SKIP production WebCodecs AVC: encoder unavailable; independent AVC mux decode passed',flush=True)
+ page.locator('#closeDialog').click()
+ # Compatibility MP4 remains optional.
+ page.locator('#export').click()
+ if page.locator('#videoFormat option[value="native-mp4"]').is_enabled():
+  page.locator('#videoFormat').select_option('native-mp4');page.locator('#videoSize').select_option('720');page.locator('#videoFPS').select_option('24')
   with page.expect_download(timeout=45000) as d:page.locator('#exportVideo').click()
   assert d.value.suggested_filename.endswith('.mp4')
   d.value.save_as('/tmp/kappa-output.mp4');subprocess.run(['ffmpeg','-v','error','-i','/tmp/kappa-output.mp4','-f','null','-'],check=True)
@@ -62,6 +89,16 @@ with sync_playwright() as p:
  assert total==1000 and len(set(frames))>=2,(total,len(set(frames)))
  im.seek(0);assert im.convert('RGBA').getchannel('A').getextrema()[0]==0
  page.locator('#closeDialog').click();assert page.evaluate('KappaMotion.getProject()')==original
+ # Fixed-palette, play-once, trimmed GIF alternative.
+ page.locator('#export').click();page.locator('#gifSize').select_option('320');page.locator('#gifFPS').select_option('10');page.locator('#gifPalette').select_option('fixed');page.locator('#gifLoop').uncheck()
+ page.locator('#exportStart').fill('0.2');page.locator('#exportEnd').fill('0.7')
+ with page.expect_download(timeout=45000) as d:page.locator('#exportGIF').click()
+ d.value.save_as('/tmp/kappa-trimmed.gif');im=Image.open('/tmp/kappa-trimmed.gif')
+ assert im.n_frames==5 and 'loop' not in im.info
+ total=0
+ for i in range(im.n_frames):im.seek(i);total+=im.info['duration']
+ assert total==500,total
+ page.locator('#closeDialog').click()
  # Cancel and recover without replacing the editable project.
  page.locator('#duration').fill('10');page.locator('#duration').press('Tab');original=page.evaluate('KappaMotion.getProject()')
  page.locator('#export').click();page.locator('#videoFormat').select_option('webm');page.locator('#videoSize').select_option('720');page.locator('#exportVideo').click()
@@ -69,6 +106,6 @@ with sync_playwright() as p:
  page.locator('#closeDialog').click();assert page.evaluate('KappaMotion.getProject()')==original
  page.set_viewport_size({'width':390,'height':844});page.locator('[data-tab="motion"]').click();page.screenshot(path=str(base/'mobile-preview.png'),full_page=True);assert page.locator('#motion').is_visible();assert not page.locator('main').is_visible();page.locator('[data-tab="stage"]').click();assert page.locator('main').is_visible()
  assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+1')
- print('PASS startup, 3D behavior math, playback, undo/redo, director, save/reopen, GLB+PNG import, PNG export, video decode, animated GIF decode, cancellation, mobile tabs; errors:',errors)
+ print('PASS startup, 3D behavior math, playback, undo/redo, director, save/reopen, GLB+PNG import, PNG export, video decode, fast-start MP4 mux decode, adaptive and trimmed GIF decode, cancellation, mobile tabs; errors:',errors)
  assert not errors,errors
  b.close()
